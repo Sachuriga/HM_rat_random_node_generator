@@ -2,15 +2,16 @@ import streamlit as st
 import pandas as pd
 import networkx as nx
 import matplotlib.pyplot as plt
+import csv
 import io
 import math
 import datetime
 
+from maze_layout import DEFAULT_LAYOUT, parse_layout
 from protocol_utils import (
     HARD_EXCLUDED_NODES,
     MIN_DISTANCE_FROM_GOAL,
     build_island_sequence,
-    build_maze_graph,
     choose_first_trial_group,
     evaluate_protocol_compliance,
     island_capacity,
@@ -29,18 +30,8 @@ st.markdown("Generates randomized start nodes based on exclusions, block-based i
 # ==========================================
 # 1. GRAPH GENERATION (Cached for Speed)
 # ==========================================
-@st.cache_data
-def load_graph(uploaded_file):
-    if uploaded_file is None:
-        return None
-
-    df = pd.read_csv(uploaded_file, header=None, names=['id', 'x', 'y'])
-    G, missing_edges = build_maze_graph(df.itertuples(index=False, name=None))
-
-    for u, v in missing_edges:
-        st.warning(f"⚠️ Warning: Manual bridge node missing in CSV: {u}-{v}")
-
-    return G
+# Key the cache by content so changing the CSV also refreshes path distances.
+load_graph = st.cache_data(max_entries=8)(parse_layout)
 
 # ==========================================
 # 2. LOGIC GENERATOR
@@ -273,20 +264,27 @@ def create_plot(G, sequence, inputs, extra_info=""):
                                node_color='gold', node_size=500, node_shape='X', alpha=0.75, ax=ax)
         ax.text(pos[old_goal_disp][0], pos[old_goal_disp][1]-15, "Old Goal", fontsize=8, color='goldenrod', ha='center')
 
-    # 6. Current Goal
-    nx.draw_networkx_nodes(G, pos, nodelist=[inputs['goal']], node_color='red',
-                           node_size=800, node_shape='*', label='Current Goal', ax=ax)
-    
-    # 7. New Sequence (The Result)
-    node_color_hex = '#ADD8E6' 
+    # Label both goals when the session switches partway through.
+    segments = inputs['goal_segments']
+    goal_labels = []
+    first = 1
+    for (target, count), color in zip(segments, ('red', 'darkgreen')):
+        nx.draw_networkx_nodes(G, pos, nodelist=[target], node_color=color,
+                               node_size=800, node_shape='*', ax=ax)
+        if len(segments) > 1:
+            ax.text(*pos[target], target, fontsize=9, ha='center', va='center',
+                    color='white', fontweight='bold')
+        goal_labels.append(f"Trials {first}–{first + count - 1} goal {target}")
+        first += count
+
+    nx.draw_networkx_nodes(G, pos, nodelist=sequence, node_color='#ADD8E6',
+                           node_size=450, edgecolors='black', ax=ax)
     for i, node in enumerate(sequence):
-        nx.draw_networkx_nodes(G, pos, nodelist=[node], node_color=node_color_hex, 
-                               node_size=450, edgecolors='black', ax=ax)
         ax.text(pos[node][0], pos[node][1]+15, str(i+1), fontsize=10, 
                  fontweight='bold', color='black', zorder=10, ha='center')
 
     # Titles and Legends
-    title_text = f"Rat: {inputs['rat_id']} | Day: {inputs['day']}\nCurrent Goal: {inputs['goal']}"
+    title_text = f"Rat: {inputs['rat_id']} | Day: {inputs['day']}\n{' | '.join(goal_labels)}"
     if extra_info:
         title_text += f"\nTrial 1 Analysis: {extra_info}"
         
@@ -353,19 +351,19 @@ def assign_trial_types(is_ephys, sess_key, n):
 # MAIN APP UI
 # ==========================================
 
-# --- Sidebar: File Upload ---
-st.sidebar.header("1. Setup")
-uploaded_file = st.sidebar.file_uploader("Upload 'node_list_new.csv'", type=['csv'])
+st.sidebar.header("1. Maze layout")
+with st.sidebar.expander("Use a different layout"):
+    override = st.file_uploader("Temporary CSV (node ID, x, y, no header)", type=["csv"])
 
-if not uploaded_file:
-    st.info("👋 Please upload the 'node_list_new.csv' file in the sidebar to begin.")
+try:
+    layout_data = override.getvalue() if override is not None else DEFAULT_LAYOUT.read_bytes()
+    G = load_graph(layout_data)
+except (OSError, ValueError, csv.Error) as exc:
+    st.error(f"Cannot load maze layout. {exc}")
     st.stop()
 
-# Load Graph
-G = load_graph(uploaded_file)
-if G is None:
-    st.error("Failed to load graph.")
-    st.stop()
+source = override.name if override is not None else f"Built-in · {DEFAULT_LAYOUT.name}"
+st.sidebar.caption(f"{source} · {G.number_of_nodes()} nodes · {G.number_of_edges()} edges")
 
 # --- Main Columns ---
 col1, col2 = st.columns(2)
@@ -462,6 +460,12 @@ with col2:
         cleaned_str = prev_used_str.replace('\n', ',').replace('\r', ',')
         prev_used = [x.strip() for x in cleaned_str.split(',') if x.strip()]
 
+        unknown = sorted(set(prev_used).difference(G))
+        if unknown:
+            st.error("Unknown previous start nodes. Paste numeric IDs from start_node_n. "
+                     + ", ".join(unknown))
+            st.stop()
+
         # Resolve groups safely
         prev_first_grp = G.nodes[prev_first_node]['group'] if prev_first_node else None
         prev_last_grp = G.nodes[prev_last_node]['group'] if prev_last_node else None
@@ -513,7 +517,6 @@ with col2:
             st.error(gen_info['error'])
 
         if sequence:
-            st.success("Sequence generated successfully!")
 
             # --- Build paste-ready table matching the 'Raw' worksheet (cols A..U) ---
             trial_types = assign_trial_types(is_ephys, sess_key, len(sequence))
@@ -547,18 +550,6 @@ with col2:
                 })
 
             df_out = pd.DataFrame(rows, columns=RAW_COLUMNS)
-
-            # --- Display Results ---
-            st.dataframe(df_out, use_container_width=True, hide_index=True)
-
-            # --- Paste-ready block: tab-separated so it drops straight into Excel ---
-            st.markdown("#### 📋 Copy → paste into Excel (Raw sheet)")
-            st.caption(
-                "Click in the box, press Ctrl/Cmd+A to select all, copy, then paste into "
-                "the first empty row of the 'Raw' sheet. Columns line up with A–U."
-            )
-            tsv = df_out.to_csv(sep='\t', index=False, header=include_header)
-            st.text_area("Paste-ready table (tab-separated)", value=tsv, height=280)
 
             # --- Protocol compliance report ---
             compliance = evaluate_protocol_compliance(
@@ -596,6 +587,7 @@ with col2:
                         "This sequence breaks a mandatory rule and must not be used as-is: "
                         + ", ".join(i['name'] for i in hard_failures)
                     )
+                    st.stop()
                 elif soft_failures:
                     st.warning(
                         "All mandatory rules pass. The protocol allows these to give way when "
@@ -605,19 +597,38 @@ with col2:
                 else:
                     st.success("Every protocol rule passes.")
 
+            # --- Display Results ---
+            st.dataframe(df_out, width="stretch", hide_index=True)
+
+            # --- Paste-ready block: tab-separated so it drops straight into Excel ---
+            st.markdown("#### 📋 Copy → paste into Excel (Raw sheet)")
+            st.caption(
+                "Click in the box, press Ctrl/Cmd+A to select all, copy, then paste into "
+                "the first empty row of the 'Raw' sheet. Columns line up with A–U."
+            )
+            tsv = df_out.to_csv(sep='\t', index=False, header=include_header)
+            st.text_area("Paste-ready table (tab-separated)", value=tsv, height=280)
+
             # --- Plot ---
             plot_inputs = make_inputs(segments, sess_key)
             fig = create_plot(G, sequence, plot_inputs, debug_info)
-            st.pyplot(fig)
+            img_buffer = io.BytesIO()
+            try:
+                fig.savefig(img_buffer, format='png', bbox_inches='tight', dpi=150)
+            finally:
+                plt.close(fig)
+            image_data = img_buffer.getvalue()
+            st.image(image_data, width="stretch")
 
             # --- Download Buttons ---
             c1, c2, c3 = st.columns(3)
 
             # CSV Download (always includes header)
-            csv = df_out.to_csv(index=False).encode('utf-8')
+            csv_data = df_out.to_csv(index=False).encode('utf-8')
             c1.download_button(
+                on_click="ignore",
                 label="📥 CSV",
-                data=csv,
+                data=csv_data,
                 file_name=f"start_nodes_{rat_id}_{day}.csv",
                 mime="text/csv",
             )
@@ -629,25 +640,20 @@ with col2:
                     df_out.to_excel(writer, index=False, sheet_name='start_nodes')
                 xlsx_buffer.seek(0)
                 c2.download_button(
+                    on_click="ignore",
                     label="📊 Excel",
                     data=xlsx_buffer,
                     file_name=f"start_nodes_{rat_id}_{day}.xlsx",
                     mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 )
-            except Exception:
+            except ImportError:
                 c2.caption("Excel export needs `openpyxl`.")
 
             # Image Download
-            img_buffer = io.BytesIO()
-            fig.savefig(img_buffer, format='png', bbox_inches='tight', dpi=150)
-            img_buffer.seek(0)
             c3.download_button(
+                on_click="ignore",
                 label="🖼️ Map",
-                data=img_buffer,
+                data=image_data,
                 file_name=f"hexmaze_map_{rat_id}_{day}.png",
                 mime="image/png",
             )
-
-        else:
-            # Error message is handled in the logic function
-            pass

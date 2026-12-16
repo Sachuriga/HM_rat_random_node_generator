@@ -1,16 +1,15 @@
 import random
 from collections import Counter
-from pathlib import Path
 
 import networkx as nx
 import pytest
 
+from maze_layout import DEFAULT_LAYOUT, parse_layout
 from protocol_utils import (
     HARD_EXCLUDED_NODES,
     MIN_DISTANCE_FROM_GOAL,
     build_island_graph,
     build_island_sequence,
-    build_maze_graph,
     choose_first_trial_group,
     evaluate_protocol_compliance,
     get_shortest_distance,
@@ -54,19 +53,9 @@ def maze():
 def real_maze():
     """The actual maze from node_list_new.csv, so capacity-sensitive rules are
     exercised against the layout the lab really uses."""
-    csv = Path(__file__).resolve().parent.parent / 'node_list_new.csv'
-    if not csv.exists():
-        pytest.skip('node_list_new.csv not available')
-
-    rows = []
-    with csv.open() as handle:
-        for line in handle:
-            parts = line.strip().split(',')
-            if len(parts) >= 3:
-                rows.append((int(parts[0]), float(parts[1]), float(parts[2])))
-
-    graph, missing = build_maze_graph(rows)
-    assert missing == []
+    graph = parse_layout(DEFAULT_LAYOUT.read_bytes())
+    assert graph.number_of_nodes() == 96
+    assert graph.number_of_edges() == 124
     return graph
 
 

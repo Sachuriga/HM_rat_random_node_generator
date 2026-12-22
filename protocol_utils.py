@@ -580,7 +580,8 @@ def choose_first_trial_group(
     prev_last_group: Optional[int] = None,
     prev_first_group: Optional[int] = None,
 ) -> Optional[int]:
-    """Pick the start island for trial 1 of an NGL session.
+    """Pick the start island for trial 1 of an NGL session, or for the first
+    trial after the goal switch of an ephys NGL session.
 
     Besides never being the goal island, it must differ from the previous goal
     island, and from the island the previous session ended on. Differing from
@@ -735,7 +736,7 @@ def _check(name: str, passed: bool, details, severity: str = 'hard') -> dict:
 def _goal_segments(per_trial_goals: Sequence[str]) -> List[Tuple[int, int]]:
     """Split a session into ``(start, stop)`` runs that share one goal node.
 
-    An ephys NGL session runs 15 trials on the old goal and 15 on the new one;
+    An ephys NGL session runs on the old goal first and then on the new one;
     rules about island usage apply within each run, not across the switch.
     """
     segments = []
@@ -806,11 +807,14 @@ def evaluate_protocol_compliance(
     ))
 
     # --- Block structure ----------------------------------------------------
+    # Each goal segment starts its own blocks, so a segment whose length is not a
+    # multiple of three must not shift the blocks of the next one.
     bad_blocks = []
-    for start in range(0, len(groups), 3):
-        block = groups[start:start + 3]
-        if len(set(block)) != len(block):
-            bad_blocks.append((start + 1, block))
+    for segment_start, segment_stop in _goal_segments(per_trial_goals):
+        for start in range(segment_start, segment_stop, 3):
+            block = groups[start:min(start + 3, segment_stop)]
+            if len(set(block)) != len(block):
+                bad_blocks.append((start + 1, block))
     checks.append(_check(
         'blocks_of_three_use_different_islands', not bad_blocks,
         f'repeating islands in blocks starting at trial {bad_blocks}' if bad_blocks else 'ok',
@@ -939,6 +943,16 @@ def evaluate_protocol_compliance(
             groups[0] != prev_goal_group,
             f'trial 1 island {groups[0]}, previous goal island {prev_goal_group}',
         ))
+
+    if session_kind == 'NGL':
+        # Ephys NGL: the first trial on the new goal follows the same rule.
+        for start, _ in _goal_segments(per_trial_goals)[1:]:
+            checks.append(_check(
+                'goal_switch_trial_island_differs_from_old_goal',
+                groups[start] != goal_groups[start - 1],
+                f'trial {start + 1} island {groups[start]}, '
+                f'old goal island {goal_groups[start - 1]}',
+            ))
 
     if session_kind == 'PT' and probe_reference_goal:
         start = sequence[0]

@@ -179,13 +179,18 @@ def allocate(maze, goal_segments, *, forced_first_node=None, soft_avoid=(),
              fallback_nodes=(), seed=0):
     islands, per_trial_goals = [], []
     for index, (goal, count) in enumerate(goal_segments):
+        if index:
+            opening_group = choose_first_trial_group(
+                maze, goal_group=maze.nodes[goal]['group'], available_groups=[1, 2, 3, 4],
+                prev_goal_group=maze.nodes[goal_segments[index - 1][0]]['group'],
+                prev_last_group=islands[-1],
+            )
+        else:
+            opening_group = maze.nodes[forced_first_node]['group'] if forced_first_node else None
         islands.extend(build_island_sequence(
             total_trials=count, available_groups=[1, 2, 3, 4],
             goal_group=maze.nodes[goal]['group'],
-            forced_t1_group=(
-                maze.nodes[forced_first_node]['group']
-                if forced_first_node and index == 0 else None
-            ),
+            forced_t1_group=opening_group,
             prev_last_group=None if index == 0 else islands[-1],
         ))
         per_trial_goals.extend([goal] * count)
@@ -719,3 +724,25 @@ def test_compliance_checks_first_trial_island_against_previous_session(maze):
     severities = {item['name']: item['severity'] for item in results}
     assert severities['first_trial_island_differs_from_prev_last'] == 'hard'
     assert severities['first_trial_island_differs_from_prev_first'] == 'soft'
+
+
+def test_compliance_blocks_restart_at_the_goal_switch(real_maze):
+    """Regression: blocks were counted from trial 1 across the goal switch, so a
+    first segment that is not a multiple of three was reported as a violation."""
+    for seed in range(20):
+        allocation, _, goals = allocate(real_maze, [('118', 10), ('205', 10)], seed=seed)
+        checks = evaluate_protocol_compliance(
+            real_maze, allocation.sequence, per_trial_goals=goals, session_kind='NGL',
+        )
+        assert not [c for c in checks if not c['passed'] and c['severity'] == 'hard']
+
+
+@pytest.mark.parametrize("switch_node, passes", [('101', False), ('301', True)])
+def test_compliance_checks_old_goal_island_at_the_goal_switch(real_maze, switch_node, passes):
+    checks = evaluate_protocol_compliance(
+        real_maze, ['201', '301', '401', switch_node],
+        per_trial_goals=['118'] * 3 + ['205'], session_kind='NGL',
+    )
+    check = next(c for c in checks if c['name'] == 'goal_switch_trial_island_differs_from_old_goal')
+    assert check['severity'] == 'hard'
+    assert check['passed'] is passes

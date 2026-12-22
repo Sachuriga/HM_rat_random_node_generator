@@ -49,6 +49,14 @@ MAX_SEQUENCE_ATTEMPTS = 40
 # the first ten rarely reach the three or four nodes a bridge goal needs.
 MAX_REUSED_START_NODES = 20
 
+# Trial-count defaults and limits. A goal segment needs one full block of three
+# so that every usable island appears in it. The upper limit only bounds the
+# input: what a goal can really support is reported when generating.
+DEFAULT_TRIALS_EPHYS = 30
+DEFAULT_TRIALS_NON_EPHYS = 20
+MIN_SEGMENT_TRIALS = 3
+MAX_TRIALS = 60
+
 
 def generate_sequence(G, inputs):
     """Build one session's start-node sequence.
@@ -57,13 +65,13 @@ def generate_sequence(G, inputs):
     any relaxations that were needed and an error message, so that this function
     stays free of Streamlit calls and can be retried without spamming the UI.
     """
-    # An ephys NGL session runs on two goals (15 trials each); every other
+    # An ephys NGL session runs on two goals, one after the other; every other
     # session is a single segment.
     segments = inputs['goal_segments']
     total_trials = sum(n for _, n in segments)
     per_trial_goals = [g for g, n in segments for _ in range(n)]
 
-    # Trial-1 rules and the capacity diagnostics use the session's first goal.
+    # Trial-1 rules use the session's first goal.
     goal_node = segments[0][0]
     goal_group = G.nodes[goal_node]['group']
     session_kind = inputs['session_kind']
@@ -143,16 +151,28 @@ def generate_sequence(G, inputs):
     # STEP 2 + 3: Island order, then nodes. Retry on a dead end.
     # ---------------------------------------------------------
     for _ in range(MAX_SEQUENCE_ATTEMPTS):
-        # Each goal segment gets its own block structure; the second one only
-        # has to not repeat the island the first one ended on.
+        # Each goal segment gets its own block structure. The first trial after a
+        # goal switch follows the NGL trial-1 rule: it avoids the old goal's
+        # island as well as the island the previous segment ended on.
         island_sequence = []
         for index, (segment_goal, segment_trials) in enumerate(segments):
             first_segment = index == 0
+            segment_goal_group = G.nodes[segment_goal]['group']
+            if first_segment:
+                opening_group = forced_t1_group
+            else:
+                opening_group = choose_first_trial_group(
+                    G,
+                    goal_group=segment_goal_group,
+                    available_groups=ALL_GROUPS,
+                    prev_goal_group=G.nodes[segments[index - 1][0]]['group'],
+                    prev_last_group=island_sequence[-1],
+                )
             island_sequence.extend(build_island_sequence(
                 total_trials=segment_trials,
                 available_groups=ALL_GROUPS,
-                goal_group=G.nodes[segment_goal]['group'],
-                forced_t1_group=forced_t1_group if first_segment else None,
+                goal_group=segment_goal_group,
+                forced_t1_group=opening_group,
                 prev_last_group=(
                     inputs['prev_last_group'] if first_segment else island_sequence[-1]
                 ),
@@ -189,30 +209,37 @@ def generate_sequence(G, inputs):
 
     # Explain *why* it failed: compare what each island can supply against what
     # the block structure asks of it.
-    needed_per_island = math.ceil(total_trials / 3)
-    capacities = {
-        island: island_capacity(
-            G, island=island, goal_node=goal_node, forbidden_set=forbidden,
-            min_distance_from_goal=MIN_DISTANCE_FROM_GOAL, distance_cache=distance_cache,
-        )
-        for island in ALL_GROUPS if island != goal_group
-    }
-    short = {i: c for i, c in capacities.items() if c < needed_per_island}
+    advice = (
+        "Lower the number of trials, pick a different goal node, or paste the previous "
+        "session's start nodes so they can fill the gap."
+    )
+    problems = []
+    for segment_goal, segment_trials in segments:
+        needed_per_island = math.ceil(segment_trials / 3)
+        capacities = {
+            island: island_capacity(
+                G, island=island, goal_node=segment_goal, forbidden_set=forbidden,
+                min_distance_from_goal=MIN_DISTANCE_FROM_GOAL, distance_cache=distance_cache,
+            )
+            for island in ALL_GROUPS if island != G.nodes[segment_goal]['group']
+        }
+        short = {i: c for i, c in capacities.items() if c < needed_per_island}
+        if short:
+            problems.append(
+                f"Goal {segment_goal} cannot support {segment_trials} trials: that needs about "
+                f"{needed_per_island} start nodes per island, but island(s) "
+                + ", ".join(f"{i} (max {c})" for i, c in sorted(short.items()))
+                + f" cannot supply that many nodes that are both >= {MIN_DISTANCE_FROM_GOAL} "
+                f"steps from the goal and non-adjacent to each other."
+            )
 
-    if short:
-        info['error'] = (
-            f"Goal {goal_node} cannot support {total_trials} trials. A {total_trials}-trial "
-            f"session needs about {needed_per_island} start nodes per island, but island(s) "
-            + ", ".join(f"{i} (max {c})" for i, c in sorted(short.items()))
-            + f" cannot supply that many nodes that are both >= {MIN_DISTANCE_FROM_GOAL} steps "
-            f"from the goal and non-adjacent to each other. Pick a different goal node."
-        )
+    if problems:
+        info['error'] = " ".join(problems + [advice])
     else:
         info['error'] = (
-            f"Could not satisfy the protocol after {MAX_SEQUENCE_ATTEMPTS} attempts. Island "
-            f"capacities are {capacities} against {needed_per_island} needed per island, so "
-            f"this is very tight. Try generating again, or reduce the list of "
-            f"previous-session start nodes."
+            f"Could not satisfy the protocol for {total_trials} trials after "
+            f"{MAX_SEQUENCE_ATTEMPTS} attempts; the islands are very close to their limit. "
+            + advice
         )
     return None, info
 
@@ -318,21 +345,24 @@ def node_codes(node_id, G):
     code = f"{letter}{node_id[1:]}"
     return letter, code, grp, int(node_id)
 
-def assign_trial_types(is_ephys, sess_key, n):
+def assign_trial_types(is_ephys, sess_key, n, switch_index=None):
     """Per-trial 'trial_type' labels following the lab protocol.
 
-    Ephys (30 trials):
+    The middle trial is n // 2 + 1 (trial 16 of 30). ``switch_index`` is the
+    0-indexed first trial on the new goal, for sessions not split in half.
+
+    Ephys (trial numbers for the default 30):
         Normal -> 1,16,30 = 4 ; else 1
         PT     -> trial 1 = 6 ; 16,30 = 4 ; else 1
         NGL    -> trial 1 = 4 ; trial 16 = 5 (goal switch) ; trial 30 = 4 ; else 1
-    Non-ephys (20 trials):
+    Non-ephys:
         Normal -> all 1
         NGL    -> trial 1 = 2 ; else 1
         PT     -> trial 1 = 3 ; else 1
     """
     tt = [1] * n
     if is_ephys:
-        mid = n // 2  # 0-indexed position of trial 16 when n == 30
+        mid = n // 2 if switch_index is None else switch_index
         tt[0] = 4
         tt[mid] = 4
         tt[-1] = 4
@@ -384,8 +414,31 @@ with col1:
     )
     sess_key = "NGL" if session_type.startswith("NGL") else ("PT" if session_type.startswith("PT") else "Normal")
 
-    num_trials = 30 if is_ephys else 20
-    st.caption(f"➡️ {num_trials} trials will be generated ({'ephys' if is_ephys else 'non-ephys'}).")
+    two_goals = is_ephys and sess_key == "NGL"
+    num_trials = int(st.number_input(
+        "Number of trials",
+        min_value=MIN_SEGMENT_TRIALS * (2 if two_goals else 1),
+        max_value=MAX_TRIALS,
+        value=DEFAULT_TRIALS_EPHYS if is_ephys else DEFAULT_TRIALS_NON_EPHYS,
+        step=1,
+        help="Defaults: 30 for ephys, 20 for non-ephys. Above roughly 30 the maze may not "
+             "have enough valid start nodes; you will get an error if so.",
+    ))
+    if two_goals:
+        # Changing the total resets this to an even split.
+        old_goal_trials = int(st.number_input(
+            "Trials on the OLD goal (before the switch)",
+            min_value=MIN_SEGMENT_TRIALS,
+            max_value=num_trials - MIN_SEGMENT_TRIALS,
+            value=num_trials // 2,
+            step=1,
+        ))
+        st.caption(
+            f"➡️ Trials 1–{old_goal_trials} use the OLD goal, "
+            f"trials {old_goal_trials + 1}–{num_trials} the NEW goal."
+        )
+    else:
+        old_goal_trials = None
 
     # Dynamic Goal Selection. The hard-excluded nodes are never used as a start
     # *or* a goal location, so they are not offered here either.
@@ -393,8 +446,10 @@ with col1:
     goal_options = [n for n in all_nodes if n not in HARD_EXCLUDED_NODES]
     goal_index = goal_options.index('118') if '118' in goal_options else 0
 
-    if is_ephys and sess_key == "NGL":
-        goal = st.selectbox("OLD Goal Node (trials 1–15)", options=goal_options, index=goal_index)
+    # Labels stay fixed: a label that changed with the trial count would make
+    # Streamlit reset the selected goal.
+    if two_goals:
+        goal = st.selectbox("OLD Goal Node (before the switch)", options=goal_options, index=goal_index)
         # Default the new goal to a different island, since a New Goal Location
         # session by definition moves the goal.
         new_default = next(
@@ -402,7 +457,7 @@ with col1:
              if G.nodes[n]['group'] != G.nodes[goal_options[goal_index]]['group']),
             goal_index,
         )
-        new_goal = st.selectbox("NEW Goal Node (trials 16–30)", options=goal_options, index=new_default)
+        new_goal = st.selectbox("NEW Goal Node (after the switch)", options=goal_options, index=new_default)
         pt_old_goal = None
     elif sess_key == "PT":
         goal = st.selectbox("Current Goal Node ID", options=goal_options, index=goal_index)
@@ -432,7 +487,8 @@ with col1:
     prev_last_node = st.selectbox("Prev Session: Last Start Node (Optional)", options=[""] + all_nodes, index=0)
     prev_goal_node = st.selectbox("Prev Session: Goal Node (Optional)", options=[""] + all_nodes, index=0)
 
-    prev_used_str = st.text_area("Prev Session: ALL Start Nodes (Copy from Excel)", value="", height=120, help="Paste a column from Excel directly.")
+    prev_used_str = st.text_area("Prev Session: ALL Start Nodes (Copy from Excel)", value="", height=120, help="Paste a column from Excel directly, in trial order. The first and last "
+                                      "entries fill in First/Last Start Node above when those are left blank.")
 
     st.subheader("4. Excel Paste Settings")
     with st.expander("Session metadata for the paste-ready 'Raw' table", expanded=True):
@@ -456,6 +512,13 @@ with col2:
     st.subheader("5. Generate")
     if st.button("🚀 Generate Sequence", type="primary"):
 
+        if pt_old_goal is not None and pt_old_goal == goal:
+            st.error(
+                "The OLD goal must differ from the current goal — with the same node every "
+                "start is trivially equidistant, so the probe rule checks nothing."
+            )
+            st.stop()
+
         # --- PARSE EXCEL PASTE / NEWLINES ---
         cleaned_str = prev_used_str.replace('\n', ',').replace('\r', ',')
         prev_used = [x.strip() for x in cleaned_str.split(',') if x.strip()]
@@ -465,6 +528,19 @@ with col2:
             st.error("Unknown previous start nodes. Paste numeric IDs from start_node_n. "
                      + ", ".join(unknown))
             st.stop()
+
+        # The pasted list is in trial order, so its ends are the previous
+        # session's first and last start nodes. An explicit selection wins.
+        if prev_used:
+            auto = []
+            if not prev_first_node:
+                prev_first_node = prev_used[0]
+                auto.append(f"first = {prev_first_node}")
+            if not prev_last_node:
+                prev_last_node = prev_used[-1]
+                auto.append(f"last = {prev_last_node}")
+            if auto:
+                st.caption("Previous start nodes read from the pasted list: " + ", ".join(auto))
 
         # Resolve groups safely
         prev_first_grp = G.nodes[prev_first_node]['group'] if prev_first_node else None
@@ -497,13 +573,12 @@ with col2:
                 "prev_used_nodes": prev_used,
             }
 
-        # --- Run Logic (NGL ephys = two goals split 15/15) ---
+        # --- Run Logic ---
         with st.spinner("Calculating optimal paths..."):
-            # An ephys NGL session splits 15/15 across the old and new goal;
-            # it is still one session, so the nodes are allocated in one pass.
-            if is_ephys and sess_key == "NGL":
-                half = num_trials // 2
-                segments = [(goal, half), (new_goal, num_trials - half)]
+            # An ephys NGL session is split across the old and new goal; it is
+            # still one session, so the nodes are allocated in one pass.
+            if two_goals:
+                segments = [(goal, old_goal_trials), (new_goal, num_trials - old_goal_trials)]
             else:
                 segments = [(goal, num_trials)]
 
@@ -519,7 +594,9 @@ with col2:
         if sequence:
 
             # --- Build paste-ready table matching the 'Raw' worksheet (cols A..U) ---
-            trial_types = assign_trial_types(is_ephys, sess_key, len(sequence))
+            trial_types = assign_trial_types(
+                is_ephys, sess_key, len(sequence), switch_index=old_goal_trials,
+            )
 
             rows = []
             for i, node_id in enumerate(sequence):
